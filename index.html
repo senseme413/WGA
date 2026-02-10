@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>CSV Search App</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 24px; }
+    .card { border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px; max-width: 1100px; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    input[type="text"] { padding: 10px 12px; border: 1px solid #d1d5db; border-radius: 10px; min-width: 320px; }
+    select, button { padding: 10px 12px; border: 1px solid #d1d5db; border-radius: 10px; background: white; cursor: pointer; }
+    button { background: #111827; color: white; border-color: #111827; }
+    button.secondary { background: white; color: #111827; }
+    small { color: #6b7280; }
+    .meta { margin-top: 10px; color: #374151; }
+    .table-wrap { margin-top: 14px; overflow: auto; border: 1px solid #e5e7eb; border-radius: 12px; }
+    table { border-collapse: collapse; width: 100%; min-width: 900px; }
+    th, td { border-bottom: 1px solid #f1f5f9; padding: 10px 12px; text-align: left; vertical-align: top; }
+    th { position: sticky; top: 0; background: #f9fafb; z-index: 1; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; background: #eef2ff; color: #3730a3; font-size: 12px; }
+    .err { color: #b91c1c; margin-top: 8px; }
+  </style>
+</head>
+
+<body>
+  <h2>CSV 搜索工具</h2>
+
+  <div class="card">
+    <div class="row">
+      <button id="loadBtn">Load merged_tables.csv</button>
+      <label class="secondary">
+        <input id="fileInput" type="file" accept=".csv" style="display:none" />
+        <button class="secondary" id="uploadBtn" type="button">Upload CSV</button>
+      </label>
+      <span id="status" class="pill">Not loaded</span>
+    </div>
+
+    <hr style="border:none;border-top:1px solid #e5e7eb;margin:14px 0;" />
+
+    <div class="row">
+      <input id="query" type="text" placeholder="输入数字组合（如 181）或关键字（如 贵人）…" />
+      <select id="mode">
+        <option value="id">Match ID (first column)</option>
+        <option value="contains" selected>Contains (all columns)</option>
+      </select>
+      <button id="searchBtn">Search</button>
+      <button id="clearBtn" class="secondary">Clear</button>
+    </div>
+
+    <div class="meta">
+      <div id="info"><small>Tip: “Contains” 会在所有字段中搜索；“Match ID” 只按第一列精确匹配。</small></div>
+      <div id="error" class="err"></div>
+    </div>
+
+    <div class="table-wrap" id="tableWrap" style="display:none;">
+      <table id="resultsTable"></table>
+    </div>
+  </div>
+
+<script>
+/**
+ * Robust-ish CSV parser (handles quotes, commas, CRLF).
+ * Returns { headers: string[], rows: Array<Record<string,string>> }
+ */
+function parseCSV(text) {
+  // Remove BOM
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+
+  const rows = [];
+  let cur = '';
+  let inQuotes = false;
+  let field = [];
+  const out = [];
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const next = text[i + 1];
+
+    if (ch === '"' && inQuotes && next === '"') { // escaped quote
+      cur += '"'; i++;
+      continue;
+    }
+    if (ch === '"') { inQuotes = !inQuotes; continue; }
+
+    if (!inQuotes && (ch === ',')) {
+      field.push(cur);
+      cur = '';
+      continue;
+    }
+    if (!inQuotes && (ch === '\n' || ch === '\r')) {
+      if (ch === '\r' && next === '\n') i++; // CRLF
+      field.push(cur);
+      cur = '';
+      out.push(field);
+      field = [];
+      continue;
+    }
+    cur += ch;
+  }
+  // last field
+  field.push(cur);
+  out.push(field);
+
+  // Drop empty trailing lines
+  const cleaned = out.filter(r => r.some(c => String(c).trim() !== ''));
+
+  if (cleaned.length === 0) return { headers: [], rows: [] };
+
+  const headers = cleaned[0].map(h => String(h).trim());
+  for (let r = 1; r < cleaned.length; r++) {
+    const obj = {};
+    for (let c = 0; c < headers.length; c++) {
+      obj[headers[c]] = (cleaned[r][c] ?? '').toString().trim();
+    }
+    rows.push(obj);
+  }
+  return { headers, rows };
+}
+
+let DB = { headers: [], rows: [] };
+let ID_COL = null;
+
+const statusEl = document.getElementById('status');
+const errorEl = document.getElementById('error');
+const tableWrap = document.getElementById('tableWrap');
+const tableEl = document.getElementById('resultsTable');
+
+function setStatus(text, ok=true) {
+  statusEl.textContent = text;
+  statusEl.style.background = ok ? '#eef2ff' : '#fee2e2';
+  statusEl.style.color = ok ? '#3730a3' : '#991b1b';
+}
+
+function setError(msg='') { errorEl.textContent = msg; }
+
+function renderTable(headers, rows) {
+  tableEl.innerHTML = '';
+  const thead = document.createElement('thead');
+  const trh = document.createElement('tr');
+  headers.forEach(h => {
+    const th = document.createElement('th');
+    th.textContent = h;
+    trh.appendChild(th);
+  });
+  thead.appendChild(trh);
+  tableEl.appendChild(thead);
+
+  const tbody = document.createElement('tbody');
+  rows.forEach(row => {
+    const tr = document.createElement('tr');
+    headers.forEach(h => {
+      const td = document.createElement('td');
+      td.textContent = row[h] ?? '';
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  });
+  tableEl.appendChild(tbody);
+  tableWrap.style.display = rows.length ? 'block' : 'none';
+}
+
+function normalize(s) {
+  return (s ?? '').toString().trim();
+}
+
+function loadFromText(csvText) {
+  const parsed = parseCSV(csvText);
+  if (!parsed.headers.length) throw new Error('CSV has no headers.');
+  DB = parsed;
+  ID_COL = DB.headers[0]; // first column as unique identifier
+  setStatus(`Loaded: ${DB.rows.length} rows`, true);
+  setError('');
+  // initial empty render
+  renderTable(DB.headers, DB.rows.slice(0, 25));
+  document.getElementById('info').innerHTML =
+    `<small>Loaded <b>${DB.rows.length}</b> rows. ID column: <b>${ID_COL}</b>. Showing first 25 rows.</small>`;
+}
+
+async function loadDefaultFile() {
+  setError('');
+  try {
+    const res = await fetch('./merged_tables.csv');
+    if (!res.ok) throw new Error(`Failed to fetch merged_tables.csv (${res.status})`);
+    const text = await res.text();
+    loadFromText(text);
+  } catch (e) {
+    setStatus('Not loaded', false);
+    setError(
+      'Could not load merged_tables.csv. If you opened this file directly (file://), the browser may block fetch.\n' +
+      'Fix: run a local server (instructions below), or use Upload CSV.'
+    );
+  }
+}
+
+function doSearch() {
+  setError('');
+  if (!DB.rows.length) {
+    setError('Database not loaded yet.');
+    return;
+  }
+  const q = normalize(document.getElementById('query').value);
+  const mode = document.getElementById('mode').value;
+
+  if (!q) {
+    renderTable(DB.headers, DB.rows.slice(0, 25));
+    document.getElementById('info').innerHTML =
+      `<small>No query. Showing first 25 rows out of <b>${DB.rows.length}</b>.</small>`;
+    return;
+  }
+
+  let matches = [];
+  if (mode === 'id') {
+    matches = DB.rows.filter(r => normalize(r[ID_COL]) === q);
+  } else {
+    const qLower = q.toLowerCase();
+    matches = DB.rows.filter(r => {
+      return DB.headers.some(h => (r[h] ?? '').toString().toLowerCase().includes(qLower));
+    });
+  }
+
+  renderTable(DB.headers, matches);
+  document.getElementById('info').innerHTML =
+    `<small>Query: <b>${q}</b> | Mode: <b>${mode}</b> | Results: <b>${matches.length}</b></small>`;
+}
+
+document.getElementById('loadBtn').addEventListener('click', loadDefaultFile);
+document.getElementById('searchBtn').addEventListener('click', doSearch);
+document.getElementById('clearBtn').addEventListener('click', () => {
+  document.getElementById('query').value = '';
+  doSearch();
+});
+
+document.getElementById('uploadBtn').addEventListener('click', () => {
+  document.getElementById('fileInput').click();
+});
+
+document.getElementById('fileInput').addEventListener('change', async (ev) => {
+  const file = ev.target.files?.[0];
+  if (!file) return;
+  setError('');
+  try {
+    const text = await file.text();
+    loadFromText(text);
+  } catch (e) {
+    setStatus('Not loaded', false);
+    setError('Failed to read the uploaded CSV.');
+  }
+});
+
+// Optional: try autoload on page open
+// loadDefaultFile();
+</script>
+
+<hr style="border:none;border-top:1px solid #e5e7eb;margin:18px 0;max-width:1100px;" />
+
+<h3>如果打开后提示无法加载 CSV（常见于 file://）</h3>
+<p style="max-width:1100px;">
+  你可以用一个本地服务器打开（任意一种）：
+</p>
+<pre style="max-width:1100px;white-space:pre-wrap;border:1px solid #e5e7eb;border-radius:12px;padding:12px;">
+# Option A (Python)
+cd your_folder
+python -m http.server 8000
+
+# Then open:
+http://localhost:8000/index.html
+</pre>
+
+</body>
+</html>
